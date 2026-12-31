@@ -1,0 +1,294 @@
+/* SIO0: controller port (0x1F801040-0x1F80104F), nocash psx-spx protocol.
+ * Port 1: DualShock (SCPH-1200) fed from the PSP controls, starting in analog mode (settings.txt analog=0: digital
+ * pad). The PSP stick is the left analog stick (with a dead zone); the right stick stays centred. The game drives
+ * the pad itself, including the DualShock config commands (0x43 config mode, 0x44 analog/digital, 0x45-0x4D queries).
+ * PSP mapping: L/R = L1/R1, SELECT+L / SELECT+R = L2/R2. Port 2: no pad. The memory card is handled at the BIOS
+ * level (card.c), so card accesses on SIO (0x81) see no device. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+#include "sio.h"
+#include "game.h"
+#include "plat.h"
+static uint16_t g_ctrl, g_mode, g_baud;
+static uint8_t g_rx;
+static int g_rx_full;
+static int g_irq;              /* JOY_STAT bit 9 */
+static int g_ack_pending;      /* /ACK of the last byte, signalled when its response is read */
+static int g_step;             /* byte index within the current transfer */
+static int g_device;           /* 0 none, 1 pad, 2 memory card (absent) */
+static uint8_t g_btn_lo = 0xFF, g_btn_hi = 0xFF;
+static uint8_t g_lx = 0x80, g_ly = 0x80;          /* left stick */
+int g_pad_analog = 1;          /* analog (DualShock) mode; settings.txt analog */
+/* settings.txt lr_shift (menu): 1 = PSP L/R are PS1 L2/R2 and SELECT+L/R are L1/R1; 0 = the other way round */
+int g_lr_shift = 0;
+static int g_config;           /* DualShock config mode */
+static uint8_t g_cmd;          /* command byte of the current transfer */
+static uint8_t g_resp[10];     /* response bytes from index 2 on */
+static int g_resp_len;         /* number of bytes after the ID byte */
+static uint8_t g_map[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};   /* bytes do comando 0x42 que ligam cada motor (0x4D) */
+static int g_mot[2];
+static uint8_t g_tx3;          /* first parameter byte (index 3) */
+
+/* Scripted input for testing: <basedir>/input.txt, lines "<vblank> <button> <duration-in-vblanks>".
+ * Buttons: start select up down left right cross circle square triangle l1 r1 l2 r2. */
+typedef struct { uint32_t at, len; uint16_t bits; uint8_t port; } Inject;   /* nome com "2" na frente: segundo controle */
+//   /* bits: lo | hi << 8 (active high) */
+#ifdef HOST
+#define INJ_MAX 4096
+#else
+#define INJ_MAX 256
+#endif
+static Inject g_inject[INJ_MAX];
+static int g_ninject, g_port2_script;
+
+static void load_inject(void)
+{
+    static const struct { const char *name; uint16_t bits; } names[] = {
+        {"select", 0x01}, {"start", 0x08}, {"up", 0x10}, {"right", 0x20}, {"down", 0x40}, {"left", 0x80},
+        {"l2", 0x100}, {"r2", 0x200}, {"l1", 0x400}, {"r1", 0x800}, {"triangle", 0x1000},
+        {"circle", 0x2000}, {"cross", 0x4000}, {"square", 0x8000},
+    };
+    char path[320], name[16];
+    snprintf(path, sizeof path, "%sinput.txt", g_basedir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    unsigned at, len;
+    while (g_ninject < INJ_MAX && fscanf(f, "%u %15s %u", &at, name, &len) == 3) {
+        int p2 = name[0] == '2';
+        g_port2_script |= p2;
+        for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+            if (!strcmp(name + p2, names[i].name)) {
+                g_inject[g_ninject++] = (Inject){at, len, names[i].bits, (uint8_t)p2};
+                break;
+            }
+    }
+    fclose(f);
+    logf_("input.txt: %d scripted presses\n", g_ninject);
+}
+
+/* Input recording / playback for repeatable test runs (settings.txt record=1 / play=1, file rec.txt next to the
+ * EBOOT). The pad state the game receives (buttons + left stick, after the PSP mapping) is recorded whenever it
+ * changes, keyed by the pad read index: the n-th time the game reads the pad (command 0x42), which follows the
+ * game's own polling rather than wall time. Lines "<read index> <lo> <hi> <lx> <ly>" (hex, buttons active high).
+ * Playback replaces the PSP controls completely (the settings menu combo still works). */
+int g_rec_record, g_rec_play;
+typedef struct { uint32_t idx; uint8_t lo, hi, lx, ly; } RecEnt;
+#define REC_MAX 65536
+static RecEnt *g_rec;
+static int g_rec_n, g_rec_written, g_rec_pos;
+static uint32_t g_pad_reads;
+
+static void rec_init(void)
+{
+    char path[320];
+    snprintf(path, sizeof path, "%srec.txt", g_basedir);
+    if (g_rec_play) {
+        g_rec_record = 0;
+        FILE *f = fopen(path, "r");
+        if (!f) { logf_("play: no rec.txt - playback off\n"); g_rec_play = 0; return; }
+        g_rec = malloc(sizeof(RecEnt) * REC_MAX);
+        unsigned idx, lo, hi, lx, ly;
+        while (g_rec && g_rec_n < REC_MAX && fscanf(f, "%x %x %x %x %x", &idx, &lo, &hi, &lx, &ly) == 5)
+            g_rec[g_rec_n++] = (RecEnt){idx, (uint8_t)lo, (uint8_t)hi, (uint8_t)lx, (uint8_t)ly};
+        fclose(f);
+        logf_("play: %d input changes from rec.txt (last at pad read %u)\n", g_rec_n,
+              g_rec_n ? (unsigned)g_rec[g_rec_n - 1].idx : 0u);
+    } else if (g_rec_record) {
+        g_rec = malloc(sizeof(RecEnt) * REC_MAX);
+        FILE *f = fopen(path, "w");               /* start a new recording */
+        if (f) fclose(f);
+        if (!g_rec || !f) { logf_("record: cannot write %s\n", path); g_rec_record = 0; return; }
+        logf_("record: input goes to rec.txt\n");
+    }
+}
+
+/* appends the new entries to rec.txt (core.c every 2 s, quit_game) */
+void rec_flush(void)
+{
+    if (!g_rec_record || g_rec_written == g_rec_n) return;
+    char path[320];
+    snprintf(path, sizeof path, "%srec.txt", g_basedir);
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    for (; g_rec_written < g_rec_n; g_rec_written++) {
+        const RecEnt *e = &g_rec[g_rec_written];
+        fprintf(f, "%x %02x %02x %02x %02x\n", (unsigned)e->idx, e->lo, e->hi, e->lx, e->ly);
+    }
+    fclose(f);
+}
+
+void sio_init(void)
+{
+    plat_pad_init();
+    load_inject();
+    rec_init();
+}
+
+/* PS1 digital pad bits (active low):
+ * lo: 0 Select, 1 L3, 2 R3, 3 Start, 4 Up, 5 Right, 6 Down, 7 Left
+ * hi: 0 L2, 1 R2, 2 L1, 3 R1, 4 Triangle, 5 Circle, 6 Cross, 7 Square */
+static void sample_buttons(int port)
+{
+    uint8_t lo = 0, hi = 0;
+    plat_pad_read(port, &lo, &hi, &g_lx, &g_ly);
+    for (int i = 0; i < g_ninject; i++)
+        if (g_inject[i].port == port && g_vblank_count >= g_inject[i].at && g_vblank_count < g_inject[i].at + g_inject[i].len) {
+            lo |= (uint8_t)g_inject[i].bits;
+            hi |= (uint8_t)(g_inject[i].bits >> 8);
+        }
+    uint32_t idx = g_pad_reads++;
+    if (g_rec_play) {
+        while (g_rec_pos < g_rec_n && g_rec[g_rec_pos].idx <= idx) g_rec_pos++;
+        if (g_rec_pos > 0) {
+            const RecEnt *e = &g_rec[g_rec_pos - 1];
+            lo = e->lo; hi = e->hi; g_lx = e->lx; g_ly = e->ly;
+        } else { lo = hi = 0; g_lx = g_ly = 0x80; }
+        if (g_rec_pos == g_rec_n && g_rec_n && idx == g_rec[g_rec_n - 1].idx + 1)
+            logf_("play: end of the recording at pad read %u, vblank %u\n", (unsigned)idx, (unsigned)g_vblank_count);
+    } else if (g_rec_record && g_rec_n < REC_MAX) {
+        const RecEnt *p = g_rec_n ? &g_rec[g_rec_n - 1] : 0;
+        if (!p || p->lo != lo || p->hi != hi || p->lx != g_lx || p->ly != g_ly)
+            g_rec[g_rec_n++] = (RecEnt){idx, lo, hi, g_lx, g_ly};
+    }
+    g_btn_lo = (uint8_t)~lo;
+    g_btn_hi = (uint8_t)~hi;
+}
+
+/* Response after the ID byte for command g_cmd (index 2: 0x5A, then data). */
+static void build_response(void)
+{
+    static const uint8_t zero6[6] = {0};
+    uint8_t *r = g_resp;
+    r[0] = 0x5A;
+    if (g_config) {
+        g_resp_len = 7;
+        memcpy(r + 1, zero6, 6);
+        switch (g_cmd) {
+        case 0x45: { uint8_t m[6] = {0x03, 0x02, (uint8_t)(g_pad_analog ? 1 : 0), 0x02, 0x01, 0x00}; memcpy(r + 1, m, 6); break; }
+        case 0x47: { uint8_t m[6] = {0x00, 0x00, 0x02, 0x00, 0x01, 0x00}; memcpy(r + 1, m, 6); break; }
+        case 0x4D: memset(r + 1, 0xFF, 6); break;
+        case 0x42: case 0x43:
+            r[1] = g_btn_lo; r[2] = g_btn_hi; r[3] = 0x80; r[4] = 0x80; r[5] = g_lx; r[6] = g_ly;
+            break;
+        default: break;                             /* 0x44, 0x46, 0x4C: zeros / filled after the parameter */
+        }
+        return;
+    }
+    r[1] = g_btn_lo;
+    r[2] = g_btn_hi;
+    if (g_pad_analog) {
+        r[3] = 0x80; r[4] = 0x80;                   /* right stick: centred */
+        r[5] = g_lx; r[6] = g_ly;
+        g_resp_len = 7;
+    } else {
+        g_resp_len = 3;
+    }
+}
+
+static void transfer(uint8_t tx)
+{
+    uint8_t rx = 0xFF;
+    int ack = 0;
+    int port = (g_ctrl >> 13) & 1;
+    if (g_step == 0) {
+        g_device = 0;
+        if (tx == 0x01 && (port == 0 || g_port2_script || plat_pad_present(1))) { g_device = 1; ack = 1; }
+    } else if (g_device == 1) {
+        if (g_step == 1) {
+            g_cmd = tx;
+            if (tx == 0x42 || tx == 0x43) sample_buttons(port);
+            rx = g_config ? 0xF3 : g_pad_analog ? 0x73 : 0x41;
+            if (!g_config && tx != 0x42 && tx != 0x43) { g_device = 0; rx = 0xFF; }   /* config cmds need config mode */
+            else { build_response(); ack = 1; }
+        } else {
+            int i = g_step - 2;
+            if (g_step >= 3 && g_step < 9) {
+                int k = g_step - 3;
+#ifdef PAD_LOG
+                { static uint8_t seen[6][32]; if (!(seen[k][tx >> 3] >> (tx & 7) & 1)) { seen[k][tx >> 3] |= 1 << (tx & 7); logf_("pad: cmd %02x byte %d = %02x vb %u\n", g_cmd, k, tx, (unsigned)g_vblank_count); } }
+#endif
+                if (g_config && g_cmd == 0x4D) {
+                    if (g_map[k] != tx) logf_("pad: motor %d = %02x\n", k, tx);
+                    g_map[k] = tx;
+                } else if (g_cmd == 0x42) {
+                    if (k == 0) g_mot[0] = g_mot[1] = 0;
+                    if (g_map[k] == 0) g_mot[0] = tx & 1;
+                    else if (g_map[k] == 1) g_mot[1] = tx;
+                    if (i == g_resp_len - 1 && (g_mot[0] | g_mot[1])) plat_rumble(g_mot[0], g_mot[1]);   /* NFS3 nunca pede */
+                }
+            }
+            if (g_step == 3) {
+                g_tx3 = tx;
+                if (g_config && g_cmd == 0x46) {
+                    uint8_t m[2][5] = {{0x00, 0x01, 0x02, 0x00, 0x0A}, {0x00, 0x01, 0x01, 0x01, 0x14}};
+                    memcpy(g_resp + 2, m[tx & 1], 5);
+                } else if (g_config && g_cmd == 0x4C) {
+                    g_resp[4] = (tx & 1) ? 0x07 : 0x04;
+                }
+            }
+            if (g_step == 4 && g_config && g_cmd == 0x44) {}   /* tx = lock flag: ignored */
+            rx = i < g_resp_len ? g_resp[i] : 0xFF;
+            ack = i < g_resp_len - 1;
+            if (i == g_resp_len - 1) {              /* last byte: apply the command */
+                if (g_cmd == 0x43) {
+                    int enter = g_tx3 == 1;
+                    if (enter != g_config) logf_("pad: %s config mode\n", enter ? "enter" : "leave");
+                    g_config = enter;
+                } else if (g_config && g_cmd == 0x44) {
+                    if ((g_tx3 == 1) != g_pad_analog) logf_("pad: %s mode\n", g_tx3 == 1 ? "analog" : "digital");
+                    g_pad_analog = g_tx3 == 1;
+                }
+            }
+        }
+    }
+    g_step++;
+    g_rx = rx;
+    g_rx_full = 1;
+    /* The device's /ACK pulse comes after the byte: libpad clears IRQ7, waits for RX, reads it and only then
+     * waits for the ACK interrupt - so the interrupt is raised when the received byte is read. */
+    if (ack) g_ack_pending = 1;
+    else g_device = 0;
+}
+
+uint32_t sio_read(uint32_t off, int size)
+{
+    (void)size;
+    switch (off) {
+    case 0x0: {
+        uint8_t v = g_rx_full ? g_rx : 0xFF;
+        g_rx_full = 0;
+        if (g_ack_pending) {
+            g_ack_pending = 0;
+            if (g_ctrl & 0x1000) { g_irq = 1; raise_irq(7); }
+        }
+        return v;
+    }
+    case 0x4: return 0x5 | (g_rx_full ? 0x2 : 0) | (g_irq ? 0x200 : 0);    /* JOY_STAT */
+    case 0x8: return g_mode;
+    case 0xA: return g_ctrl;
+    case 0xE: return g_baud;
+    }
+    return 0;
+}
+
+void sio_write(uint32_t off, uint32_t v, int size)
+{
+    (void)size;
+    switch (off) {
+    case 0x0: transfer((uint8_t)v); break;
+    case 0x8: g_mode = (uint16_t)v; break;
+    case 0xA:
+        if (v & 0x40) { g_ctrl = 0; g_irq = 0; g_rx_full = 0; g_step = 0; g_ack_pending = 0; break; }   /* reset */
+        if (v & 0x10) g_irq = 0;                                                    /* acknowledge */
+        if (!(v & 0x2)) g_step = 0;                                                 /* deselect */
+        else if (!(g_ctrl & 0x2)) g_step = 0;                                       /* new select */
+        g_ctrl = (uint16_t)(v & ~0x50);
+        break;
+    case 0xE: g_baud = (uint16_t)v; break;
+    }
+}
+
+/* filme nativo (movie.c): botões apertados agora, ativos em 1 (lo | hi << 8) */
+int sio_buttons(void) { sample_buttons(0); return (uint8_t)~g_btn_lo | (uint8_t)~g_btn_hi << 8; }

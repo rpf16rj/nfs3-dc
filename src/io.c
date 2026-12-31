@@ -1,0 +1,364 @@
+/* PS1 I/O area 0x1F801000-0x1F802FFF: interrupt controller, DMA, timers, GPU/SPU/CD ports.
+ * Unhandled registers behave like plain memory and are logged on first access. */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "rt.h"
+#include "gpu.h"
+#include "cdrom.h"
+#include "sio.h"
+#include "card.h"
+#include "spu.h"
+#include "prof.h"
+#include "mdec.h"
+#include "raster.h"
+#include "game.h"
+
+uint32_t g_i_stat, g_i_mask;
+/* indexed by address - 0x1F800000, so offsets below read like the hardware addresses */
+static uint8_t g_io[0x3000] __attribute__((aligned(4)));
+static uint8_t g_seen[0x3000];
+uint32_t g_vblank_count;
+uint32_t g_gpu_lists;          /* GPU linked-list DMAs (~ game frames drawn) */
+uint64_t g_gpu_us;             /* time spent executing GPU display lists (rasterizer) */
+uint32_t g_pace_hist[5];       /* display lists by vblanks since the previous one: [1], [2], [3], [4+] */
+
+#define IO32(off) (*(uint32_t *)(g_io + (off)))
+#define IO16(off) (*(uint16_t *)(g_io + (off)))
+
+void io_init(void)
+{
+    memset(g_io, 0, sizeof g_io);
+    IO32(0x1060) = 0x00000B88;   /* RAM_SIZE */
+}
+
+static void seen(uint32_t off, const char *rw, uint32_t v)
+{
+    if (g_seen[off]) return;
+    g_seen[off] = 1;
+    logf_("io first %s %08x = %08x\n", rw, (unsigned)(0x1F800000u + off), (unsigned)v);
+}
+
+void raise_irq(int bit) { g_i_stat |= 1u << bit; }
+
+void io_vblank(void)
+{
+    g_vblank_count++;
+    card_tick();
+    raise_irq(0);
+    gpu_present();
+}
+
+/* ---- DMA -------------------------------------------------------------------------------------------------- */
+
+static void dma_irq(int ch)
+{
+    uint32_t dicr = IO32(0x10F4);
+    if (dicr & (1u << (16 + ch))) {
+        dicr |= 1u << (24 + ch);
+        IO32(0x10F4) = dicr;
+        if ((dicr & 0x00800000u) && (dicr & 0x7F000000u)) {
+            IO32(0x10F4) |= 0x80000000u;
+            raise_irq(3);
+        }
+    }
+}
+
+void gpu_walk(uint32_t madr);   /* gpu.c */
+static void dma_run(int ch)
+{
+    uint32_t base = 0x1080 + ch * 0x10;
+    uint32_t madr = IO32(base) & 0x1FFFFC, bcr = IO32(base + 4), chcr = IO32(base + 8);
+    switch (ch) {
+    case 2: /* GPU */
+        if ((chcr & 0x600) == 0x400) {          /* linked list */
+            PHASE_BEGIN(PH_GPU);
+            g_gpu_lists++;
+            {   /* frame pacing: vblanks since the previous display list (1, 2, 3, 4+), logged by gpu.c */
+                static uint32_t last_vb;
+                uint32_t d = g_vblank_count - last_vb;
+                last_vb = g_vblank_count;
+                g_pace_hist[d >= 4 ? 4 : d]++;
+            }
+            uint64_t t0 = now_us();
+            gpu_walk(madr);
+            g_gpu_us += now_us() - t0;
+            PHASE_END();
+        } else {                                /* block / sync mode */
+            uint32_t words = (bcr & 0xFFFF) * ((bcr >> 16) ? (bcr >> 16) : 1);
+            if (chcr & 1) {
+                for (uint32_t i = 0; i < words; i++) gpu_gp0(*(uint32_t *)(g_ram + ((madr + 4 * i) & 0x1FFFFC)));
+            } else {
+                for (uint32_t i = 0; i < words; i++) *(uint32_t *)(g_ram + ((madr + 4 * i) & 0x1FFFFC)) = gpu_read();
+            }
+        }
+        break;
+    case 0: /* MDEC in */
+        mdec_dma_in(madr, (bcr & 0xFFFF) * ((bcr >> 16) ? (bcr >> 16) : 1));
+        break;
+    case 1: /* MDEC out: deferred while the decode command is still receiving its input */
+        if (!mdec_dma_out(madr, (bcr & 0xFFFF) * ((bcr >> 16) ? (bcr >> 16) : 1))) return;
+        break;
+    case 3: /* CD-ROM */
+        pcd_dma(madr, (bcr & 0xFFFF) * ((bcr >> 16) ? (bcr >> 16) : 1));
+        break;
+    case 4: /* SPU: sound RAM transfer (block mode: BS words x BA blocks) */
+        psx_spu_dma(madr, (bcr & 0xFFFF) * ((bcr >> 16) ? (bcr >> 16) : 1), chcr & 1);
+        break;
+    case 6: { /* OTC: reverse-clear ordering table */
+        uint32_t n = bcr & 0xFFFF ? bcr & 0xFFFF : 0x10000;
+        uint32_t a = madr;
+        for (uint32_t i = 0; i < n; i++) {
+            *(uint32_t *)(g_ram + a) = (i == n - 1) ? 0x00FFFFFFu : ((a - 4) & 0x1FFFFC);
+            a = (a - 4) & 0x1FFFFC;
+        }
+        break;
+    }
+    default:
+        logf_("DMA%d start madr=%08x bcr=%08x chcr=%08x (ignored)\n", ch, (unsigned)madr, (unsigned)bcr, (unsigned)chcr);
+        break;
+    }
+    IO32(base + 8) = chcr & ~0x11000000u;
+    dma_irq(ch);
+}
+
+void io_dma_done(int ch)
+{
+    IO32(0x1088 + ch * 0x10) &= ~0x11000000u;
+    dma_irq(ch);
+}
+
+/* ---- timers ------------------------------------------------------------------------------------------- */
+
+static uint32_t timer_count(int t)
+{
+    uint64_t us = now_us();
+    uint32_t mode = IO32(0x1104 + t * 0x10);
+    uint32_t v;
+    if (t == 1 && (mode & 0x100)) v = (uint32_t)(us / NFS3_HBLANK_US); /* hblank: ~15734 Hz, PAL 15625 Hz */
+    else if (t == 2 && (mode & 0x200)) v = (uint32_t)(us * 33869 / 8000); /* sysclk/8 */
+    else v = (uint32_t)(us * 33869 / 1000);                           /* sysclk 33.8688 MHz */
+    uint32_t target = IO32(0x1108 + t * 0x10) & 0xFFFF;
+    if ((mode & 0x8) && target) v %= target + 1;
+    return v & 0xFFFF;
+}
+
+/* Timer interrupts (NFS3: SetRCnt(RCntCNT2, target, RCntMdINTR) drives the game's tick counter through the BIOS
+ * root counter event). A timer with "IRQ at target" (mode bit 4) and a target raises its I_STAT bit (4 + t) once per
+ * period (target + 1 clocks), computed from the real clock at every poll; a mode or target change restarts it. */
+static uint32_t g_timer_due[3];       /* periods due but not raised yet */
+uint32_t g_timer_ticks[3], g_timer_lost[3];   /* statistics (core.c 2-s report) */
+int io_timers_more(void) { return g_timer_due[0] || g_timer_due[1] || g_timer_due[2]; }
+void io_timers_tick(uint64_t t)
+{
+    static uint32_t seen_mode[3], seen_target[3];
+    static uint64_t next[3], period[3];
+    for (int n = 0; n < 3; n++) {
+        uint32_t mode = IO32(0x1104 + n * 0x10), target = IO32(0x1108 + n * 0x10) & 0xFFFF;
+        if (mode != seen_mode[n] || target != seen_target[n]) {
+            seen_mode[n] = mode; seen_target[n] = target;
+            period[n] = 0;
+            if ((mode & 0x10) && target) {
+                double hz = (n == 1 && (mode & 0x100)) ? 1e6 / NFS3_HBLANK_US
+                          : (n == 2 && (mode & 0x200)) ? 33868800.0 / 8 : 33868800.0;
+                period[n] = (uint64_t)((target + 1) * 1e6 / hz);
+                if (!period[n]) period[n] = 1;
+                next[n] = t + period[n];
+                logf_("timer %d: mode %04x target %u -> IRQ every %u us\n", n, (unsigned)mode, (unsigned)target,
+                      (unsigned)period[n]);
+            }
+        }
+        /* Every period counts: NFS3's race clock and simulation advance by one tick per timer 2 interrupt. Ticks
+         * that fall due while the game does not poll (waiting for the Media Engine, long loops) or while the
+         * previous interrupt is still pending are kept and raised one by one as soon as the BIOS acknowledged the
+         * previous one. Dropping them ran the game at 84% speed (race clock 16.95 s in 20.18 s). After more than
+         * 64 missed periods (a stall of ~0.5 s at 128 Hz) the rest is dropped. */
+        if (period[n] && t >= next[n]) {
+            uint64_t k = (t - next[n]) / period[n] + 1;
+            next[n] += k * period[n];
+            g_timer_due[n] += (uint32_t)k;
+            if (g_timer_due[n] > 64) { g_timer_lost[n] += g_timer_due[n] - 64; g_timer_due[n] = 64; }
+        }
+        if (g_timer_due[n] && !(g_i_stat & (1u << (4 + n)))) {
+            raise_irq(4 + n);
+            g_timer_due[n]--;
+            g_timer_ticks[n]++;
+        }
+    }
+}
+
+/* ---- register access ---------------------------------------------------------------------------------- */
+
+static uint32_t io_read(uint32_t a, int size)
+{
+    uint32_t p = a & 0x1FFFFFFFu;
+    if (p < 0x1F801000u || p >= 0x1F803000u) {
+        if (p >= 0x1FC00000u && p < 0x1FC80000u) return 0;   /* BIOS ROM: there is none (HLE BIOS) */
+        logf_("read%d from unmapped %08x\n", size * 8, (unsigned)a);
+        return 0;
+    }
+    uint32_t off = p - 0x1F800000u;
+    uint32_t v;
+    if (off >= 0x1800 && off < 0x1804) return pcd_read(off - 0x1800);
+    if (off >= 0x1040 && off < 0x1050) return sio_read(off - 0x1040, size);
+    if (off >= 0x1C00 && off < 0x2000) {
+        if (size == 4) return psx_spu_read16(off) | (psx_spu_read16(off + 2) << 16);
+        v = psx_spu_read16(off);
+        return size == 1 ? (v >> ((off & 1) * 8)) & 0xFF : v;
+    }
+    switch (off & ~3u) {
+    case 0x1070: v = g_i_stat; break;
+    case 0x1074: v = g_i_mask; break;
+    case 0x1810: v = gpu_read(); break;
+    case 0x1820: case 0x1824: v = mdec_read(off & 4); break;
+    case 0x1814: v = gpu_status() | ((g_vblank_count & 1) << 31); break;
+    case 0x1100: case 0x1110: case 0x1120: v = timer_count((off - 0x1100) >> 4); break;
+    case 0x10A8:                                   /* DMA2 CHCR: busy while the ME works (DrawSync polls it) */
+        v = IO32(0x10A8);
+        break;
+    default:
+        v = size == 4 ? IO32(off & ~3u) : size == 2 ? IO16(off & ~1u) : g_io[off];
+        seen(off, "read", v);
+        return v;
+    }
+    if (size == 2) v = (off & 2) ? v >> 16 : v & 0xFFFF;
+    else if (size == 1) v = (v >> ((off & 3) * 8)) & 0xFF;
+    return v;
+}
+
+static void io_write(uint32_t a, uint32_t v, int size)
+{
+    uint32_t p = a & 0x1FFFFFFFu;
+    if (p == 0x1FFE0130u) return;                  /* cache control */
+    if (p < 0x1F801000u || p >= 0x1F803000u) {
+        logf_("write%d to unmapped %08x = %08x\n", size * 8, (unsigned)a, (unsigned)v);
+        return;
+    }
+    uint32_t off = p - 0x1F800000u;
+    if (off >= 0x1800 && off < 0x1804) { pcd_write(off - 0x1800, v); return; }
+    if (off >= 0x1040 && off < 0x1050) { sio_write(off - 0x1040, v, size); return; }
+    if (off >= 0x1C00 && off < 0x2000) {
+        if (size == 4) { psx_spu_write16(off, v & 0xFFFF); psx_spu_write16(off + 2, v >> 16); }
+        else psx_spu_write16(off, v);
+        return;
+    }
+    switch (off & ~3u) {
+    case 0x1070: g_i_stat &= v; return;           /* acknowledge */
+    case 0x1074: g_i_mask = v & 0x7FF; if (g_i_stat & g_i_mask) g_poll_budget = 0; return;   /* pendente: entrega já */
+    case 0x1810: gpu_gp0(v); return;
+    case 0x1820: case 0x1824: mdec_write(off & 4, v); return;
+    case 0x1814: gpu_gp1(v); return;
+    case 0x10F4: {                                 /* DICR: writing 1 to flag bits clears them */
+        uint32_t d = IO32(0x10F4);
+        if (size < 4) {   /* NFS3's libapi sets the channel enables with `sb` to 0x1F8010F6: merge into the word
+                           * (bytes not written keep their bits; their flag bits are not acknowledged) */
+            uint32_t sh = (off & 3) * 8, m = (size == 1 ? 0xFFu : 0xFFFFu) << sh;
+            v = ((d & 0x00FFFFFFu) & ~m) | ((v << sh) & m);
+        }
+        {   /* bring-up diagnostics: who changes the channel enables */
+            static int n;
+            if (n < 40 && ((d ^ v) & 0x00FF0000u)) {
+                n++;
+                logf_("DICR write %08x (was %08x) size %d, last fn %08x\n", (unsigned)v, (unsigned)d, size,
+                      (unsigned)g_trace[(g_trace_pos - 1) & (TRACE_SIZE - 1)]);
+            }
+        }
+        d = (d & 0x7F000000u & ~(v & 0x7F000000u)) | (v & 0x00FFFFFFu);
+        if ((d & 0x00800000u) && (d & 0x7F000000u)) d |= 0x80000000u;
+        IO32(0x10F4) = d;
+        return;
+    }
+    }
+    if (size == 4) IO32(off & ~3u) = v;
+    else if (size == 2) IO16(off & ~1u) = (uint16_t)v;
+    else g_io[off] = (uint8_t)v;
+    if (off >= 0x1080 && off < 0x10F0 && (off & 0xF) == 8 && (v & 0x01000000u)) {
+        int ch = (off - 0x1080) >> 4;
+        if (IO32(0x10F0) & (8u << (ch * 4))) dma_run(ch);
+        return;
+    }
+    seen(off, "write", v);
+}
+
+uint32_t io_r8(uint32_t a) { return io_read(a, 1); }
+uint32_t io_r16(uint32_t a) { return io_read(a, 2); }
+uint32_t io_r32(uint32_t a) { return io_read(a, 4); }
+void io_w8(uint32_t a, uint32_t v) { io_write(a, v, 1); }
+void io_w16(uint32_t a, uint32_t v) { io_write(a, v, 2); }
+void io_w32(uint32_t a, uint32_t v) { io_write(a, v, 4); }
+
+/* Out-of-line paths of the checked accessors (nfs3rt.h): low KB of RAM -> dummy area, scratchpad, I/O. */
+static uint8_t g_lowram[0x400] __attribute__((aligned(4)));
+static uint8_t *slow_ptr(uint32_t a)
+{
+    uint32_t p = a & 0x1FFFFFFFu;
+    if (RAM_HIT(p)) return g_lowram + (p & 0x3FF);
+    if (SCR_HIT(p)) return g_ram + (p & 0x3FF);
+    return 0;
+}
+uint32_t mem_slow_r8(uint32_t a) { uint8_t *h = slow_ptr(a); return h ? *h : io_r8(a); }
+uint32_t mem_slow_r16(uint32_t a) { uint8_t *h = slow_ptr(a); return h ? *(uint16_t *)h : io_r16(a); }
+uint32_t mem_slow_r32(uint32_t a) { uint8_t *h = slow_ptr(a); return h ? *(uint32_t *)h : io_r32(a); }
+void mem_slow_w8(uint32_t a, uint32_t v) { uint8_t *h = slow_ptr(a); if (h) *h = (uint8_t)v; else io_w8(a, v); }
+void mem_slow_w16(uint32_t a, uint32_t v) { uint8_t *h = slow_ptr(a); if (h) *(uint16_t *)h = (uint16_t)v; else io_w16(a, v); }
+void mem_slow_w32(uint32_t a, uint32_t v) { uint8_t *h = slow_ptr(a); if (h) *(uint32_t *)h = v; else io_w32(a, v); }
+
+/* ---- memory profile (NFS3_MEMPROF builds of the generated code, see nfs3rt.h) ------------------------------- */
+
+#define MP_SLOTS 8192
+static uint32_t g_mp_fn[MP_SLOTS];
+static uint8_t g_mp_fl[MP_SLOTS];
+static int g_mp_used, g_mp_dirty;
+static uint8_t g_mp_scr[256];
+
+static void mp_note(uint32_t fn, uint32_t a, int w)
+{
+    static int n_low;
+    uint32_t p = a & 0x1FFFFFFFu;
+    int fl = 1;
+    if (SCR_HIT(p) && !g_mp_scr[(p & 0x3FF) >> 2]) { g_mp_scr[(p & 0x3FF) >> 2] = 1; g_mp_dirty = 1; }
+    if (!RAM_HIT(p) && !SCR_HIT(p)) fl |= 2;                    /* I/O, BIOS ROM, expansion, cache control */
+    else if (RAM_HIT(p) && (p & (PSX_RAM_SIZE - 1)) < 0x400) {    /* low RAM: shared with the scratchpad */
+        fl |= 4;
+        if (n_low < 200) { n_low++; logf_("memprof: fn %08x %s low RAM %08x\n", (unsigned)fn, w ? "writes" : "reads", (unsigned)a); }
+    }
+    uint32_t h = (fn * 0x9E3779B1u) >> 19;
+    for (int i = 0; i < MP_SLOTS; i++) {
+        uint32_t j = (h + i) & (MP_SLOTS - 1);
+        if (g_mp_fn[j] == fn) {
+            if ((g_mp_fl[j] | fl) != g_mp_fl[j]) { g_mp_fl[j] |= fl; g_mp_dirty = 1; }
+            return;
+        }
+        if (!g_mp_fn[j]) { g_mp_fn[j] = fn; g_mp_fl[j] = fl; g_mp_used++; g_mp_dirty = 1; return; }
+    }
+}
+
+uint32_t memprof_r(uint32_t a, uint32_t fn, int size)
+{
+    mp_note(fn, a, 0);
+    return size == 1 ? mem_r8(a) : size == 2 ? mem_r16(a) : mem_r32(a);
+}
+
+void memprof_w(uint32_t a, uint32_t v, uint32_t fn, int size)
+{
+    mp_note(fn, a, 1);
+    if (size == 1) mem_w8(a, (uint8_t)v); else if (size == 2) mem_w16(a, (uint16_t)v); else mem_w32(a, v);
+}
+
+/* Called from the poll loop every few seconds: memprof.txt = "<module << 24 | address> <flags>" per function. */
+void memprof_dump(void)
+{
+    if (!g_mp_dirty) return;
+    g_mp_dirty = 0;
+    char path[300];
+    snprintf(path, sizeof path, "%smemprof.txt", g_basedir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# scratchpad words used:");
+    for (int j = 0; j < 256; j++)
+        if (g_mp_scr[j]) fprintf(f, " %03x", j * 4);
+    fprintf(f, "\n");
+    for (int j = 0; j < MP_SLOTS; j++)
+        if (g_mp_fn[j]) fprintf(f, "%08x %d\n", (unsigned)g_mp_fn[j], g_mp_fl[j]);
+    fclose(f);
+}

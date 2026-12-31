@@ -1,0 +1,27 @@
+# Dados do jogo e tudo que sai deles: nunca publicar
+work/
+test/
+releases/
+art/
+disc/
+dreamcolor_vmu/
+generated/
+src/dc_vmu_art.h
+src/dc_vmu_icon.h
+*.cdi
+*.elf
+*.iso
+*.bin
+*.cue
+*.chd
+*.PAK
+*.PVR
+*.zip
+# Base baixada por tools/generate.sh
+upstream/
+# Local
+build/
+__pycache__/
+*.log
+.claude/
+CLAUDE.md
